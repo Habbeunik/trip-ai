@@ -14,10 +14,11 @@ from pydantic import BaseModel, Field
 from agent import trip_planner_graph
 from agent.runner import run_turn_invoke, run_turn_stream
 from core.errors import TripMindError, map_exception
+from core.formatting import OutputFormat, coerce_format, mime_for, render
 from core.log_context import log_turn
 from core.logging_config import configure_logging, get_logger
 from core.stream_events import EVENT_TURN_END
-from core.stream_sink import format_sse
+from core.stream_sink import StreamFormatter, format_sse
 
 load_dotenv()
 configure_logging()
@@ -28,11 +29,18 @@ app = FastAPI(title="TripMind API", version="1.0.0")
 
 class MessageRequest(BaseModel):
     text: str = Field(min_length=1, description="User message for the trip planner.")
+    format: OutputFormat | None = Field(
+        default=None,
+        description="Display format for assistant text: plain, markdown, or html. "
+        "Defaults to the server's TRIPMIND_OUTPUT_FORMAT (markdown).",
+    )
 
 
 class MessageResponse(BaseModel):
     current_node: str | None = None
     assistant_text: str | None = None
+    format: str | None = None
+    content_type: str | None = None
     trip_structured_data: dict[str, Any] | None = None
 
 
@@ -44,7 +52,9 @@ def _require_openai_key() -> None:
         )
 
 
-def _latest_assistant_payload(state: dict[str, Any]) -> MessageResponse:
+def _latest_assistant_payload(
+    state: dict[str, Any], fmt: OutputFormat
+) -> MessageResponse:
     from langchain_core.messages import AIMessage
 
     from agent import STRUCTURED_TRIP_DATA_KEY
@@ -63,9 +73,13 @@ def _latest_assistant_payload(state: dict[str, Any]) -> MessageResponse:
         if assistant_text is not None and trip_structured_data is not None:
             break
 
+    # Render the human-facing text into the requested format; structured data stays canonical.
+    rendered_text = render(assistant_text, fmt) if assistant_text else assistant_text
     return MessageResponse(
         current_node=state.get("current_node"),
-        assistant_text=assistant_text,
+        assistant_text=rendered_text,
+        format=str(fmt),
+        content_type=mime_for(fmt),
         trip_structured_data=trip_structured_data,
     )
 
@@ -79,6 +93,7 @@ def health() -> dict[str, str]:
 def post_message(thread_id: str, body: MessageRequest) -> MessageResponse:
     """Blocking turn — returns the latest assistant text and structured data."""
     _require_openai_key()
+    fmt = coerce_format(body.format)
     config = {"configurable": {"thread_id": thread_id}}
     turn_id = str(uuid.uuid4())
     try:
@@ -95,17 +110,19 @@ def post_message(thread_id: str, body: MessageRequest) -> MessageResponse:
         logger.error("api_turn_failed detail=%s", err.detail, exc_info=exc)
         raise HTTPException(status_code=500, detail=err.user_message) from exc
 
-    return _latest_assistant_payload(state)
+    return _latest_assistant_payload(state, fmt)
 
 
 @app.post("/v1/trips/{thread_id}/messages/stream")
 def post_message_stream(thread_id: str, body: MessageRequest) -> StreamingResponse:
     """Streaming turn — SSE events: token, assistant_message, structured, error, turn_end."""
     _require_openai_key()
+    fmt = coerce_format(body.format)
     config = {"configurable": {"thread_id": thread_id}}
     turn_id = str(uuid.uuid4())
 
     def event_generator():
+        formatter = StreamFormatter(fmt)
         try:
             with log_turn(thread_id=thread_id, turn_id=turn_id):
                 for event in run_turn_stream(
@@ -114,13 +131,18 @@ def post_message_stream(thread_id: str, body: MessageRequest) -> StreamingRespon
                     config=config,
                 ):
                     if event.get("type") == EVENT_TURN_END:
-                        payload = {
-                            "type": EVENT_TURN_END,
-                            "current_node": event.get("current_node"),
-                        }
-                        yield format_sse(payload)
+                        for flushed in formatter.finalize():
+                            yield format_sse(flushed)
+                        yield format_sse(
+                            {
+                                "type": EVENT_TURN_END,
+                                "current_node": event.get("current_node"),
+                                "format": str(fmt),
+                            }
+                        )
                         continue
-                    yield format_sse(event)
+                    for out_event in formatter.process(event):
+                        yield format_sse(out_event)
         except TripMindError as err:
             yield format_sse(
                 {

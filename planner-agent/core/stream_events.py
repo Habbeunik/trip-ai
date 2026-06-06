@@ -9,6 +9,7 @@ StreamWriter = Callable[[dict[str, Any]], None]
 EVENT_TOKEN = "token"
 EVENT_ASSISTANT_MESSAGE = "assistant_message"
 EVENT_STRUCTURED = "structured"
+EVENT_SUGGESTED_REPLIES = "suggested_replies"
 EVENT_ERROR = "error"
 EVENT_TURN_END = "turn_end"
 
@@ -25,6 +26,13 @@ def emit_assistant_message(writer: StreamWriter, text: str) -> None:
 
 def emit_structured(writer: StreamWriter, trip_structured_data: dict[str, Any]) -> None:
     writer({"type": EVENT_STRUCTURED, "trip_structured_data": trip_structured_data})
+
+
+def emit_suggested_replies(writer: StreamWriter, replies: list[str]) -> None:
+    """Emit tappable quick-reply suggestions for the latest question/decision point."""
+    cleaned = [r.strip() for r in (replies or []) if r and r.strip()]
+    if cleaned:
+        writer({"type": EVENT_SUGGESTED_REPLIES, "replies": cleaned})
 
 
 def emit_error(writer: StreamWriter, *, message: str, code: str) -> None:

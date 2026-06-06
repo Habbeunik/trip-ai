@@ -71,28 +71,46 @@ uvicorn api.app:app --reload --port 8000
 ```bash
 curl -s -X POST "http://127.0.0.1:8000/v1/trips/my-session/messages" \
   -H "Content-Type: application/json" \
-  -d '{"text": "Trip to Santorini next month"}'
+  -d '{"text": "Trip to Santorini next month", "format": "html"}'
 ```
+
+The response includes `assistant_text` rendered in the requested `format`, plus
+`format` and `content_type`. `trip_structured_data` always stays canonical (the
+itinerary body is Markdown).
 
 ### Streaming turn (SSE)
 
 ```bash
 curl -N -X POST "http://127.0.0.1:8000/v1/trips/my-session/messages/stream" \
   -H "Content-Type: application/json" \
-  -d '{"text": "Trip to Santorini next month"}'
+  -d '{"text": "Trip to Santorini next month", "format": "markdown"}'
 ```
 
 Event types (Server-Sent Events):
 
 | Event | When |
 |-------|------|
-| `token` | Itinerary text chunk (`draft_itinerary`) |
-| `assistant_message` | Full short reply (preference question, search summary, feedback) |
+| `token` | Streamed text chunk (itinerary, questions, summaries, extras) |
+| `assistant_message` | Full short reply (fallback when streaming is unavailable) |
 | `structured` | `trip_structured_data` JSON payload |
+| `suggested_replies` | Tappable quick-reply chips (`replies`: list of strings) |
 | `error` | User-safe error (`message`, `code`) |
 | `turn_end` | Turn finished (`current_node`) |
 
 Use the same `thread_id` in the URL to keep LangGraph checkpoint state across requests.
+
+### Output formatting
+
+The agent always produces canonical **Markdown**; display formatting is decoupled and chosen by the consumer.
+
+- Per request: send `"format": "plain" | "markdown" | "html"`.
+- Server default: `TRIPMIND_OUTPUT_FORMAT` (defaults to `markdown`).
+- Terminal default: `TRIPMIND_CONSOLE_FORMAT` (defaults to `markdown`).
+
+Streaming behavior by format:
+
+- `markdown` — `token` events stream live (token-by-token); the client renders Markdown.
+- `plain` / `html` — token text is buffered and delivered as a single formatted `assistant_message` per segment (Markdown can't be converted token-by-token), with a `format` field on the event. `turn_end` always carries the active `format`.
 
 ## Logging and errors
 
