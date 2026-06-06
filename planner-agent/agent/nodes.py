@@ -5,6 +5,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+from langgraph.config import get_stream_writer
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent import (
@@ -14,7 +15,14 @@ from agent import (
     structured_data_from_itinerary,
     structured_data_from_search_results,
 )
-from tools import search_activities, search_flights, search_hotels
+from core.errors import TripMindError
+from core.llm_gateway import invoke_llm, stream_llm_text
+from core.log_context import log_node
+from core.node_errors import llm_failure_state
+from core.stream_events import emit_assistant_message, emit_structured, emit_token
+from features.activities.tools import search_activities
+from features.flights.tools import search_flights
+from features.lodging.tools import search_hotels
 
 _PREFERENCE_ORDER: tuple[str, ...] = (
     "origin",
@@ -85,6 +93,14 @@ def _trip_llm() -> ChatOpenAI:
     return ChatOpenAI(model="gpt-4o", temperature=0.2)
 
 
+def _writer():
+    return get_stream_writer()
+
+
+def _stream_assistant_message(text: str) -> None:
+    emit_assistant_message(_writer(), text)
+
+
 def _messages_for_llm(messages: list[BaseMessage]) -> list[BaseMessage]:
     """Trim and normalize message history for reliable extraction prompts."""
     return list(messages)
@@ -123,9 +139,19 @@ def collect_preferences_node(state: TripState) -> dict[str, Any]:
             "and leave missing_field and follow_up_question null."
         )
     )
-    extraction: _PreferenceExtraction = llm.invoke(
-        [system, *_messages_for_llm(messages)]
-    )
+    try:
+        extraction = invoke_llm(
+            "collect_preferences",
+            llm,
+            [system, *_messages_for_llm(messages)],
+            operation="structured_preference_extraction",
+        )
+    except TripMindError as err:
+        return llm_failure_state(
+            err,
+            current_node="collect_preferences",
+            route_after_collect="end",
+        )
 
     if extraction.complete and extraction.preferences:
         prefs = _normalize_preferences(extraction.preferences.model_dump())
@@ -142,12 +168,12 @@ def collect_preferences_node(state: TripState) -> dict[str, Any]:
     question = extraction.follow_up_question or (
         f"Could you share your {missing.replace('_', ' ')}?"
     )
+    structured = structured_data_for_preference_gap(pending_preference_key=missing)
+    _stream_assistant_message(question)
+    emit_structured(_writer(), structured.model_dump(mode="json"))
     return {
         "messages": [
-            assistant_message_with_structured_data(
-                question,
-                structured_data_for_preference_gap(pending_preference_key=missing),
-            )
+            assistant_message_with_structured_data(question, structured),
         ],
         "current_node": "collect_preferences",
         "route_after_collect": "end",
@@ -157,6 +183,11 @@ def collect_preferences_node(state: TripState) -> dict[str, Any]:
 
 def search_node(state: TripState) -> dict[str, Any]:
     """Run flight, hotel, and activity tools sequentially and stash structured mock results."""
+    with log_node("search"):
+        return _search_node(state)
+
+
+def _search_node(state: TripState) -> dict[str, Any]:
     prefs = state.get("preferences") or {}
     origin = prefs["origin"]
     destination = prefs["destination"]
@@ -184,6 +215,8 @@ def search_node(state: TripState) -> dict[str, Any]:
         prefs, flights, hotels, activities
     )
     summary = "Here are updated flight, hotel, and activity options for your trip."
+    _stream_assistant_message(summary)
+    emit_structured(_writer(), structured.model_dump(mode="json"))
     return {
         "flights": flights,
         "hotels": hotels,
@@ -225,23 +258,23 @@ def draft_itinerary_node(state: TripState) -> dict[str, Any]:
         )
     )
     human = HumanMessage(content=json.dumps(payload, default=str))
-    response = llm.invoke([system, human])
-    raw = response.content
-    if isinstance(raw, str):
-        text = raw
-    elif isinstance(raw, list):
-        parts: list[str] = []
-        for block in raw:
-            if isinstance(block, dict) and "text" in block:
-                parts.append(str(block["text"]))
-            else:
-                parts.append(str(block))
-        text = "".join(parts)
-    else:
-        text = str(raw)
+    parts: list[str] = []
+    try:
+        for chunk_text in stream_llm_text(
+            "draft_itinerary",
+            llm,
+            [system, human],
+            operation="itinerary_generation",
+        ):
+            parts.append(chunk_text)
+            emit_token(_writer(), chunk_text)
+    except TripMindError as err:
+        return llm_failure_state(err, current_node="search")
+
+    text = "".join(parts).strip()
 
     return {
-        "itinerary": text.strip(),
+        "itinerary": text,
         "current_node": "present",
     }
 
@@ -257,6 +290,9 @@ def present_node(state: TripState) -> dict[str, Any]:
     structured = structured_data_from_itinerary(
         prefs, itinerary, flights, hotels, activities
     )
+    footer = "\n\nWould you like to change anything?"
+    emit_token(_writer(), footer)
+    emit_structured(_writer(), structured.model_dump(mode="json"))
     return {
         "messages": [assistant_message_with_structured_data(body, structured)],
         "current_node": "awaiting_feedback",
@@ -275,31 +311,38 @@ def feedback_node(state: TripState) -> dict[str, Any]:
             "one short sentence asking for a clear yes or no."
         )
     )
-    intent: _ChangeIntent = llm.invoke([system, *_messages_for_llm(messages)])
+    try:
+        intent = invoke_llm(
+            "feedback",
+            llm,
+            [system, *_messages_for_llm(messages)],
+            operation="change_intent_classification",
+        )
+    except TripMindError as err:
+        return llm_failure_state(err, current_node="awaiting_feedback")
 
     if intent.clarification_reply:
+        _stream_assistant_message(intent.clarification_reply)
         return {
             "messages": [AIMessage(content=intent.clarification_reply)],
             "current_node": "awaiting_feedback",
         }
 
     if intent.wants_changes:
+        reply = (
+            "Sure — tell me what you'd like to change (dates, city, budget, interests, or party size)."
+        )
+        _stream_assistant_message(reply)
         return {
-            "messages": [
-                AIMessage(
-                    content="Sure — tell me what you'd like to change (dates, city, budget, interests, or party size)."
-                )
-            ],
+            "messages": [AIMessage(content=reply)],
             "current_node": "collect_preferences",
             "resume_at_collect": True,
         }
 
+    reply = "Wonderful — enjoy your trip! You can close the session whenever you're ready."
+    _stream_assistant_message(reply)
     return {
-        "messages": [
-            AIMessage(
-                content="Wonderful — enjoy your trip! You can close the session whenever you're ready."
-            )
-        ],
+        "messages": [AIMessage(content=reply)],
         "current_node": "done",
     }
 

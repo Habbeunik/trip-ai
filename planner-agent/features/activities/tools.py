@@ -1,11 +1,49 @@
 """Activities search tool with Google Places support and mock fallback."""
 
+from typing import Any
+
 from langchain_core.tools import tool
 
-from tools import google_places_text_search, map_google_place_to_activity
+from core.errors import TripMindError
+from core.logging_config import get_logger
+from integrations.google_places import (
+    extract_place_photo_dicts,
+    google_places_text_search,
+)
+
+logger = get_logger("features.activities")
 
 
-# Return deterministic mock activities when live provider calls are unavailable.
+def map_google_place_to_activity(place: dict[str, Any], category: str) -> dict[str, Any]:
+    """Map a Google place result into the app's normalized activity response."""
+    types = place.get("types", [])
+    type_list = [str(item).replace("_", " ") for item in types if isinstance(item, str)]
+    rating = float(place.get("rating", 4.3))
+    price_level = place.get("price_level")
+    level = price_level if isinstance(price_level, int) else 1
+    estimated_price = [0, 20, 40, 70, 110][max(0, min(4, level))]
+    return {
+        "name": str(place.get("name", "Local experience")),
+        "category": category,
+        "duration_hours": 2.5 if category in {"food", "nightlife"} else 3.5,
+        "price_usd": estimated_price,
+        "description": str(
+            place.get(
+                "formatted_address",
+                "Popular local activity spot with strong visitor reviews.",
+            )
+        ),
+        "best_time_of_day": "evening"
+        if category in {"food", "nightlife"}
+        else "afternoon",
+        "rating": round(rating, 1),
+        "source": "google_places",
+        "place_id": str(place.get("place_id", "")),
+        "review_count": int(place.get("user_ratings_total", 0) or 0),
+        "images": extract_place_photo_dicts(place),
+    }
+
+
 def _mock_activities(destination: str, interests: list[str]) -> list[dict]:
     """Return deterministic mock activities when live provider calls are unavailable."""
     city = destination.strip().title()
@@ -54,7 +92,6 @@ def _mock_activities(destination: str, interests: list[str]) -> list[dict]:
     ]
 
 
-# Build Google Places text search queries from destination and user interests.
 def _activity_queries(destination: str, interests: list[str]) -> list[tuple[str, str]]:
     """Build Google Places text search queries from destination and user interests."""
     tags = [tag.strip().lower() for tag in interests if tag.strip()] or ["top things to do"]
@@ -65,6 +102,7 @@ def _activity_queries(destination: str, interests: list[str]) -> list[tuple[str,
     if not queries:
         queries.append((f"top attractions in {destination}", "sightseeing"))
     return queries
+
 
 @tool
 def search_activities(destination: str, interests: list[str]) -> list[dict]:
@@ -83,7 +121,13 @@ def search_activities(destination: str, interests: list[str]) -> list[dict]:
                 activities.append(map_google_place_to_activity(place, category=category))
                 if len(activities) >= 5:
                     return activities
-    except Exception:
+    except TripMindError as err:
+        logger.warning(
+            "search_activities_places_failed destination=%r code=%s",
+            destination,
+            err.code,
+            exc_info=err.cause,
+        )
         activities = []
     if activities:
         return activities[:5]
