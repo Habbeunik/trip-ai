@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+/* Light mode — clean Dialogix-style white */
+:root {
+  --background: #ffffff;
+  --foreground: #111827;
+  --muted: #6b7280;
+  --muted-foreground: #9ca3af;
+  --border: #e5e7eb;
+  --surface: #ffffff;
+  --surface-hover: #f9fafb;
+  --accent: #f97316;
+  --accent-hover: #ea580c;
+  --accent-soft: #fff7ed;
+  --accent-muted: #ffedd5;
+  --user-bubble: #f97316;
+  --shadow: rgba(17, 24, 39, 0.06);
+  --composer-shadow: rgba(249, 115, 22, 0.12);
+}
+
+/* Dark mode */
+.dark {
+  --background: #0a0a0a;
+  --foreground: #f3f4f6;
+  --muted: #9ca3af;
+  --muted-foreground: #6b7280;
+  --border: #27272a;
+  --surface: #141414;
+  --surface-hover: #1c1c1c;
+  --accent: #fb923c;
+  --accent-hover: #f97316;
+  --accent-soft: rgba(249, 115, 22, 0.12);
+  --accent-muted: rgba(249, 115, 22, 0.2);
+  --user-bubble: #c2410c;
+  --shadow: rgba(0, 0, 0, 0.35);
+  --composer-shadow: rgba(249, 115, 22, 0.15);
+}
+
+@theme inline {
+  --font-sans: var(--font-fredoka), "Fredoka", ui-rounded, ui-sans-serif, system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-surface: var(--surface);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

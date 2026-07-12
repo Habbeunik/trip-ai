@@ -37,11 +37,38 @@ class MessageRequest(BaseModel):
 
 
 class MessageResponse(BaseModel):
-    current_node: str | None = None
-    assistant_text: str | None = None
-    format: str | None = None
-    content_type: str | None = None
-    trip_structured_data: dict[str, Any] | None = None
+    current_node: str | None = Field(
+        default=None,
+        description="Graph node after this turn (e.g. awaiting_feedback, done).",
+    )
+    assistant_text: str | None = Field(
+        default=None,
+        description="Latest assistant reply rendered in the requested format.",
+    )
+    format: str | None = Field(
+        default=None,
+        description="Display format applied to assistant_text: plain, markdown, or html.",
+    )
+    content_type: str | None = Field(
+        default=None,
+        description="MIME type for assistant_text (text/plain, text/markdown, or text/html).",
+    )
+    trip_structured_data: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Canonical structured trip payload (TripStructuredDataV1). Itinerary body stays "
+            "Markdown. attributes.pending_preference_key may be set during collection "
+            "(e.g. origin, destination, departure_date, vibe)."
+        ),
+    )
+    suggested_replies: list[str] | None = Field(
+        default=None,
+        description=(
+            "Tappable quick-reply chips for the latest question or decision point. "
+            "Always null on this blocking endpoint; use POST .../messages/stream and "
+            "listen for suggested_replies SSE events for interactive UIs."
+        ),
+    )
 
 
 def _require_openai_key() -> None:
@@ -91,7 +118,11 @@ def health() -> dict[str, str]:
 
 @app.post("/v1/trips/{thread_id}/messages", response_model=MessageResponse)
 def post_message(thread_id: str, body: MessageRequest) -> MessageResponse:
-    """Blocking turn — returns the latest assistant text and structured data."""
+    """Blocking turn — returns assistant text, structured data, and routing state.
+
+    Does not include suggested_replies (quick-reply chips); those are emitted only
+    on the streaming endpoint. Interactive clients should use POST .../messages/stream.
+    """
     _require_openai_key()
     fmt = coerce_format(body.format)
     config = {"configurable": {"thread_id": thread_id}}
@@ -115,7 +146,19 @@ def post_message(thread_id: str, body: MessageRequest) -> MessageResponse:
 
 @app.post("/v1/trips/{thread_id}/messages/stream")
 def post_message_stream(thread_id: str, body: MessageRequest) -> StreamingResponse:
-    """Streaming turn — SSE events: token, assistant_message, structured, error, turn_end."""
+    """Streaming turn over Server-Sent Events.
+
+    Event types:
+    - token — streamed text chunk (live when format=markdown)
+    - assistant_message — full formatted reply segment (plain/html, or markdown fallback)
+    - structured — trip_structured_data JSON (canonical Markdown itinerary inside)
+    - suggested_replies — quick-reply chips ({replies: list[str]})
+    - error — user-safe failure ({message, code})
+    - turn_end — turn finished ({current_node, format})
+
+    For plain/html, token text is buffered and flushed as assistant_message at segment
+    boundaries; suggested_replies and structured events pass through unchanged.
+    """
     _require_openai_key()
     fmt = coerce_format(body.format)
     config = {"configurable": {"thread_id": thread_id}}

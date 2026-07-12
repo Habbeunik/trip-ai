@@ -49,7 +49,12 @@ def bind_node(node: str) -> Token[LogContext]:
 
 def reset_log_context(token: Token[LogContext]) -> None:
     """Restore the previous context after bind_turn / bind_node."""
-    _log_context.reset(token)
+    try:
+        _log_context.reset(token)
+    except ValueError:
+        # SSE/async generators can resume in a different context than where the token
+        # was created; the request scope is ending so dropping the reset is safe.
+        pass
 
 
 @contextmanager

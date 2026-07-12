@@ -27,7 +27,7 @@ OPENAI_API_KEY=sk-...
 GOOGLE_MAPS_API_KEY=...
 ```
 
-## Run the app
+## Run the terminal app
 
 Always use the venv Python (not system `python3`):
 
@@ -56,15 +56,69 @@ You should see `TripMind — AI Trip Planner` and a `You:` prompt. Use **Ctrl+C*
 
 The terminal **streams itinerary tokens** as they are generated (long replies appear progressively). Preference and feedback turns still arrive as a single message (structured LLM output).
 
-## HTTP API (clients)
+## HTTP API
 
-Start the API server:
+The FastAPI server lives in `api/app.py` (REST + SSE). It uses the same agent, venv, and `.env` as the terminal app — complete **Setup** above first (`pip install -r requirements.txt` installs `fastapi` and `uvicorn`).
+
+### Start the API server
+
+From `planner-agent/` with the venv activated:
 
 ```bash
 cd planner-agent
-source .venv/bin/activate
+source .venv/bin/activate   # Fish: source .venv/bin/activate.fish
 uvicorn api.app:app --reload --port 8000
 ```
+
+Fish (activate script is different from bash/zsh):
+
+```fish
+cd planner-agent
+source .venv/bin/activate.fish
+uvicorn api.app:app --reload --port 8000
+```
+
+Without activating the venv:
+
+```bash
+cd planner-agent
+.venv/bin/uvicorn api.app:app --reload --port 8000
+```
+
+You should see Uvicorn listening on `http://127.0.0.1:8000`. Use **Ctrl+C** to stop.
+
+### Verify it is running
+
+```bash
+curl -s http://127.0.0.1:8000/health
+# {"status":"ok"}
+```
+
+Interactive API docs (Swagger UI): **http://127.0.0.1:8000/docs**
+
+### Starting a conversation (`thread_id`)
+
+There is no separate “create thread” endpoint. **Your client picks a `thread_id`** (any stable string; a UUID is fine) and sends it in the URL. The first message POST starts the conversation; LangGraph creates checkpoint state automatically.
+
+```bash
+# Example: generate once per trip/session in your app
+THREAD_ID="7f3c9a2e-4b1d-4e8a-9c0d-1a2b3c4d5e6f"
+
+curl -s -X POST "http://127.0.0.1:8000/v1/trips/${THREAD_ID}/messages" \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Trip from NYC to Lisbon in July"}'
+```
+
+Reuse the same `thread_id` on every follow-up message so the agent remembers preferences and the itinerary. Interactive UIs should prefer the streaming endpoint below for quick-reply chips.
+
+### Endpoints
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/health` | Liveness check |
+| `GET` | `/docs` | Swagger UI |
+| `POST` | `/v1/trips/{thread_id}/messages` | One blocking turn |
+| `POST` | `/v1/trips/{thread_id}/messages/stream` | One streaming turn (SSE) |
 
 ### Blocking turn
 
@@ -76,7 +130,8 @@ curl -s -X POST "http://127.0.0.1:8000/v1/trips/my-session/messages" \
 
 The response includes `assistant_text` rendered in the requested `format`, plus
 `format` and `content_type`. `trip_structured_data` always stays canonical (the
-itinerary body is Markdown).
+itinerary body is Markdown). `suggested_replies` is always `null` here — use the
+streaming endpoint below for quick-reply chips.
 
 ### Streaming turn (SSE)
 
@@ -95,7 +150,10 @@ Event types (Server-Sent Events):
 | `structured` | `trip_structured_data` JSON payload |
 | `suggested_replies` | Tappable quick-reply chips (`replies`: list of strings) |
 | `error` | User-safe error (`message`, `code`) |
-| `turn_end` | Turn finished (`current_node`) |
+| `turn_end` | Turn finished (`current_node`, `format`) |
+
+During preference collection, `trip_structured_data.attributes.pending_preference_key`
+may indicate which field is being asked for (e.g. `destination`, `vibe`).
 
 Use the same `thread_id` in the URL to keep LangGraph checkpoint state across requests.
 
@@ -132,7 +190,8 @@ On provider failures (quota, auth, rate limits), the session **stays open**—fi
 | Quota / billing message in the terminal | Check [OpenAI billing](https://platform.openai.com/settings/organization/billing); see `logs/tripmind.log` for `provider_quota`. |
 | `ModuleNotFoundError: No module named 'dotenv'` (or `langchain`, etc.) | Dependencies are not installed in the interpreter you used. Activate `.venv` or run `.venv/bin/python main.py`. |
 | `can't open file '.../trip-planner/main.py'` | `main.py` lives under `planner-agent/`, not the repo root. `cd planner-agent` first. |
-| `Set a valid OPENAI_API_KEY in .env` | Add a real key to `planner-agent/.env`. |
+| `OPENAI_API_KEY is not configured` (HTTP 503) | Add a real key to `planner-agent/.env` and restart Uvicorn. |
+| `'case' builtin not inside of switch block` when activating venv | You are in Fish; use `source .venv/bin/activate.fish`, not `activate`. |
 
 To skip bytecode caches locally (optional):
 
